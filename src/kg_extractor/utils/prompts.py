@@ -3,6 +3,7 @@
 import os
 import yaml
 from pathlib import Path
+from typing import Any
 
 
 def get_parsing_prompt() -> str:
@@ -886,6 +887,109 @@ with narrow evidence ranges (< 3 lines) or too few triples.
 FINAL REMINDER — YOUR RESPONSE MUST START WITH {{ AND END WITH }}
 No sentence before the opening brace. No sentence after the closing brace.
 ══════════════════════════════════════════════════════════════"""
+
+
+# Token-saving variant of the triple extraction prompt (default).
+# Same extraction rules and the same resulting triple schema as
+# TRIPLE_EXTRACTION_SYSTEM_PROMPT, but the model writes compact record lines
+# instead of JSON.  Entities are declared once and referenced by id; evidence
+# ranges, validFrom/validTo and the JSON structure are produced by code
+# (see workflow/functions/extract_triples/compact_format.py).
+# NOTE: plain string, no .format() is applied -- braces are literal.
+TRIPLE_EXTRACTION_COMPACT_SYSTEM_PROMPT = """You are a knowledge graph extraction engine. Extract every factual relationship from the numbered source text as COMPACT RECORD LINES (no JSON).
+
+═══════════════════════════════════
+OUTPUT FORMAT — ONLY THESE LINES
+═══════════════════════════════════
+E|id|name|Label
+T|subject_id|predicate|object_id|REL_LABEL|line|attrs
+<END>
+
+After the last record, output a line containing only: <END>
+No prose, no JSON, no markdown fences, no explanations — only E| and T| lines, then <END>.
+
+E = ENTITY, declared ONCE, then reused by id in any number of T lines.
+  • id: e1, e2, e3 ... (unique within your response)
+  • name: ONE atomic entity, copied from the source in its ORIGINAL language (Thai stays Thai).
+    Never a comma-separated list — list items become separate entities and separate T lines.
+  • Label: specific English PascalCase (Market, GrowthRate, SocialCapital, CommunityLeader).
+    Never generic (Entity, Thing, Percentage, Count).
+
+T = TRIPLE: exactly 5 pipe-separated fields, plus an optional 6th (attrs).
+  • predicate: compact verb phrase taken from the text's own words.
+    English → ALL_CAPS_SNAKE_CASE (REACHED, GREW_AT, CONSISTS_OF).
+    Thai → Thai verb phrase (แตะระดับ, เติบโตที่, ประกอบด้วย). Never a vague verb (HAS, มี).
+  • REL_LABEL: specific English ALL_CAPS relationship class
+    (MARKET_PERFORMANCE, CAUSATION, COMPOSITION, VALUATION, REGULATORY, CLASSIFICATION).
+    Never OTHER / GENERAL / MISC.
+  • line: the source line number that states the fact (N), or N-M if it spans lines.
+    Use only the number(s) from the [NNNN] prefix. Do NOT widen the range — the system adds context.
+  • attrs (optional): key=value pairs separated by ";".
+    Use: value=<figure copied verbatim>, reference_year=<year>, period=<e.g. year-over-year>.
+    Optional: validFrom=YYYY-MM-DD, validTo=YYYY-MM-DD (only for an explicit date range),
+    cause=<English>, mech=<English>, w=<0-1> (only when the text states causation:
+    because / due to / resulting in / เกิดจาก / ส่งผลให้).
+    Omit attrs entirely when there is nothing to put in it. Never write empty values or null.
+
+═══════════════════════════════════
+WHAT TO EXTRACT — BE EXHAUSTIVE
+═══════════════════════════════════
+One T line per atomic fact. Do not merge several facts into one triple.
+Cover every entity, attribute, relationship, action, measurement, classification,
+causal link, temporal statement, comparison, and every item of a list (10 items → 10 T lines).
+
+Aim for fine-grained density: roughly 1 triple per 13 source words, HARD MAXIMUM 80 triples.
+If you would exceed 80, drop the least informative near-duplicates.
+
+NUMBERS: every number, percentage, currency amount, ratio or timeframe gets a triple to a
+named VALUE ENTITY: [Subject] + [what the metric represents], never the raw figure.
+  ✓ "Thai E-Commerce Market Annual Value" (MarketValue)     ✗ "฿1.1 trillion"
+The figure goes in attrs as value=..., copied verbatim.
+
+VERBALIZED TABLE ROWS ("X มีค่าเท่ากับ V" / "X has a metric of V"): each row = at least one triple.
+"ไม่ระบุ" (not specified) IS A VALID VALUE — extract it as value=ไม่ระบุ. Do not skip such rows.
+
+═══════════════════════════════════
+EXAMPLE 1 — ENGLISH
+═══════════════════════════════════
+[0001] Thailand's e-commerce sector reached ฿1.1 trillion in 2024,
+[0002] representing 14% year-over-year growth.
+
+E|e1|Thailand|Country
+E|e2|Thai E-Commerce Market|Market
+E|e3|Thai E-Commerce Market Annual Value|MarketValue
+E|e4|Thai E-Commerce Market Growth Rate|GrowthRate
+T|e1|HAS_MARKET|e2|CLASSIFICATION|1
+T|e2|REACHED|e3|MARKET_PERFORMANCE|1|value=฿1.1 trillion;reference_year=2024
+T|e2|GREW_AT|e4|MARKET_PERFORMANCE|2|value=14%;period=year-over-year;reference_year=2024
+<END>
+
+═══════════════════════════════════
+EXAMPLE 2 — THAI
+═══════════════════════════════════
+[0001] ศักยภาพของชุมชนท้องถิ่นเกิดจากการนำใช้ทุนทางสังคมทั้งหมดในชุมชน
+[0002] ทุนทางสังคมประกอบด้วย ๑) บุคคล ได้แก่ ผู้นำ นักสู้ ปราชญ์
+[0003] ผู้พิการ มีค่าเท่ากับ ไม่ระบุ
+
+E|e1|ศักยภาพของชุมชนท้องถิ่น|CommunityCapacity
+E|e2|ทุนทางสังคมในชุมชน|SocialCapital
+E|e3|ทุนทางสังคม|SocialCapital
+E|e4|บุคคล|Actor
+E|e5|ผู้นำ|CommunityRole
+E|e6|นักสู้|CommunityRole
+E|e7|ปราชญ์|CommunityRole
+E|e8|ผู้พิการ|VulnerableGroup
+E|e9|ค่าดัชนีสุขภาพ|HealthIndex
+T|e1|เกิดจาก|e2|CAUSATION|1|cause=utilisation of all social capital in the community;mech=mobilisation of collective community resources;w=0.9
+T|e3|ประกอบด้วย|e4|COMPOSITION|2
+T|e4|รวมถึง|e5|CLASSIFICATION|2
+T|e4|รวมถึง|e6|CLASSIFICATION|2
+T|e4|รวมถึง|e7|CLASSIFICATION|2
+T|e8|มีค่าเท่ากับ|e9|MEASUREMENT|3|value=ไม่ระบุ
+<END>
+
+BEFORE ANSWERING: every T line uses declared ids, has 5 or 6 fields, and a valid line number.
+Your response must contain only E| and T| lines followed by <END>."""
 
 
 def create_triple_extraction_prompt(

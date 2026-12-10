@@ -9,6 +9,7 @@ which runs after this node and before refinement.
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,9 +26,14 @@ from kg_extractor.utils.model_setup import (
 )
 from kg_extractor.utils.prompts import (
     TRIPLE_EXTRACTION_SYSTEM_PROMPT,
+    TRIPLE_EXTRACTION_COMPACT_SYSTEM_PROMPT,
     create_triple_extraction_user_message,
 )
 from kg_extractor.utils.llm_response_parser import parse_triple_extraction_response
+from kg_extractor.workflow.functions.extract_triples.compact_format import (
+    has_compact_records,
+    parse_compact_response,
+)
 from kg_extractor.workflow.functions.chunk_document.semantic_chunker import SemanticChunker
 
 # Try to import faster JSON library
@@ -36,6 +42,18 @@ try:
     HAS_ORJSON = True
 except ImportError:
     HAS_ORJSON = False
+
+
+# Output format.  "compact" (default) = token-saving E|/T| records assembled into the
+# same triple schema by code; "json" = the original verbose JSON prompt.
+TRIPLE_OUTPUT_FORMAT = os.getenv("TRIPLE_OUTPUT_FORMAT", "compact").strip().lower()
+
+# Per-call output budget for the compact format.  A chunk whose answer hits this limit
+# is split in half by lines and each half re-extracted (split-and-retry), so every call
+# stays small instead of relying on one huge generation.
+COMPACT_MAX_OUTPUT_TOKENS = int(os.getenv("TRIPLET_MAX_OUTPUT_TOKENS", "4096"))
+COMPACT_MAX_SPLIT_DEPTH = 6
+JSON_MAX_OUTPUT_TOKENS = 24000
 
 
 class TripleExtractor:
@@ -60,6 +78,7 @@ class TripleExtractor:
         llm_model: str = TRIPLET_MODEL,
         batch_size: int = 1,
         max_workers: int = 20,
+        output_format: str = TRIPLE_OUTPUT_FORMAT,
     ):
         """Initialize the triple extractor.
 
@@ -68,15 +87,22 @@ class TripleExtractor:
             llm_model: Model to use for LLM analysis
             batch_size: Number of chunks to batch together in one LLM call (>1 for batching)
             max_workers: Maximum number of concurrent worker threads
+            output_format: "compact" (token-saving, default) or "json" (original)
         """
         self.llm_provider = llm_provider
         self.llm_model = llm_model
         self.batch_size = max(1, batch_size)
         self.max_workers = max(1, max_workers)
 
+        self.output_format = output_format if output_format in ("compact", "json") else "compact"
+
         # E1 fix: single shared, stateless LLM instance (no chat history).
-        # max_tokens=24000: sized to match the 80-triple hard cap in the prompt.
-        self._llm = get_reasoning_llm(model=self.llm_model, temperature=0.3, max_tokens=24000)
+        # json format: max_tokens=24000 sized to the 80-triple cap of the verbose JSON.
+        # compact format: small fixed budget + split-and-retry on truncation.
+        max_tokens = (
+            COMPACT_MAX_OUTPUT_TOKENS if self.output_format == "compact" else JSON_MAX_OUTPUT_TOKENS
+        )
+        self._llm = get_reasoning_llm(model=self.llm_model, temperature=0.3, max_tokens=max_tokens)
 
     def extract_triples_from_chunks(
         self,
@@ -164,19 +190,22 @@ class TripleExtractor:
         # Number the content lines for LLM input
         numbered_content, original_lines = self._number_chunk_content(content)
 
-        # Create user message with numbered content
-        user_message = create_triple_extraction_user_message(
-            numbered_content, source_file, chunk_id
-        )
+        if self.output_format == "compact":
+            triples = self._extract_compact(original_lines, 0, len(original_lines), source_file, chunk_id)
+        else:
+            # Create user message with numbered content
+            user_message = create_triple_extraction_user_message(
+                numbered_content, source_file, chunk_id
+            )
 
-        # Get LLM response (stateless call)
-        response = self._get_llm_response(user_message)
+            # Get LLM response (stateless call)
+            response = self._get_llm_response(user_message)
 
-        # Parse response to extract triples and metadata
-        parsed_data = self._parse_llm_response(response)
+            # Parse response to extract triples and metadata
+            parsed_data = self._parse_llm_response(response)
+            triples = parsed_data.get("discovered_triples", [])
 
         # Post-process: resolve evidence_lines -> evidence_quote from source
-        triples = parsed_data.get("discovered_triples", [])
         triples = self._resolve_evidence_lines(triples, original_lines)
 
         # NOTE: Thai->English translation of the _en fields is intentionally NOT
@@ -187,6 +216,73 @@ class TripleExtractor:
             "chunk_id": chunk_id,
             "triples": triples,
         }
+
+    def _extract_compact(
+        self,
+        original_lines: List[str],
+        lo: int,
+        hi: int,
+        source_file: str,
+        chunk_id: int,
+        depth: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Compact-format extraction of ``original_lines[lo:hi]`` with split-and-retry.
+
+        Lines keep their GLOBAL numbers (``lo + 1`` ...) so evidence lines from any
+        sub-piece index straight into ``original_lines``.  If the model's answer is
+        cut off by the output-token limit, the piece is halved by lines and each half
+        is re-extracted at the same fixed budget, instead of raising the budget.
+        """
+        if hi <= lo:
+            return []
+        piece = original_lines[lo:hi]
+        if not "".join(piece).strip():
+            return []
+
+        numbered = SemanticChunker._build_numbered_content(piece, start_number=lo + 1)
+        user_message = create_triple_extraction_user_message(numbered, source_file, chunk_id)
+        response, finish = self._get_llm_response_with_finish(
+            TRIPLE_EXTRACTION_COMPACT_SYSTEM_PROMPT, user_message
+        )
+        truncated = finish == "length"
+
+        if truncated and (hi - lo) > 1 and depth < COMPACT_MAX_SPLIT_DEPTH:
+            mid = lo + (hi - lo) // 2
+            return (
+                self._extract_compact(original_lines, lo, mid, source_file, chunk_id, depth + 1)
+                + self._extract_compact(original_lines, mid, hi, source_file, chunk_id, depth + 1)
+            )
+
+        if truncated:
+            print(
+                f"Warning: chunk {chunk_id} lines {lo + 1}-{hi} truncated and cannot be "
+                f"split further; keeping the complete records only (some triples lost)"
+            )
+
+        if not has_compact_records(response) and "discovered_triples" in (response or ""):
+            # Model ignored the compact format and answered in the legacy JSON schema.
+            return self._parse_llm_response(response).get("discovered_triples", [])
+
+        triples, skipped = parse_compact_response(
+            response, n_lines=len(original_lines), drop_last_line=truncated
+        )
+        if skipped:
+            print(f"  chunk {chunk_id}: {skipped} malformed compact record(s) skipped")
+        return triples
+
+    def _get_llm_response_with_finish(self, system_prompt: str, user_message: str) -> tuple:
+        """Thread-safe LLM call that also returns the finish reason (``"length"`` = truncated)."""
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        try:
+            response = self._llm.invoke(
+                [SystemMessage(content=system_prompt), HumanMessage(content=user_message)]
+            )
+            meta = getattr(response, "response_metadata", None) or {}
+            return response.content, meta.get("finish_reason")
+        except Exception as e:
+            print(f"Warning: Failed to get LLM response: {e}")
+            return "", "error"
 
     def _get_llm_response(self, user_message: str) -> str:
         """Thread-safe LLM call (E1 fix).
