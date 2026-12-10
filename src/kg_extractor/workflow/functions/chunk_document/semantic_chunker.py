@@ -187,14 +187,14 @@ class SemanticChunker:
         return ""
 
     def _get_llm_response(self, prompt: str) -> str:
-        try:
-            from kg_extractor.utils.model_setup import get_llm_response
-            return get_llm_response(
-                prompt, self.llm_provider, self.llm_model, temperature=0.3
-            )
-        except Exception as e:
-            print(f"Warning: Failed to get LLM response: {e}")
-            return '{"chunks": []}'
+        # Let errors propagate: _get_llm_response_with_retry owns retry/backoff, and
+        # _get_chunk_ranges owns the per-section fallback after retries are exhausted.
+        # (Swallowing the error here made the retries dead code and silently turned a
+        # failed section into one huge chunk.)
+        from kg_extractor.utils.model_setup import get_llm_response
+        return get_llm_response(
+            prompt, self.llm_provider, self.llm_model, temperature=0.3
+        )
 
     # ── LLM prompt builder ──────────────────────────────────────────────
 
