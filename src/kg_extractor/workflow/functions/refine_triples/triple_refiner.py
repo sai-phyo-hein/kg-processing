@@ -62,6 +62,7 @@ Optimisation notes
 """
 
 import json
+import os
 import re
 import time
 import uuid
@@ -100,6 +101,15 @@ QUERY_BATCH_SIZE = 50
 # How many pairs to send per LLM batch call.  Larger = fewer calls but bigger
 # prompts; 50 is a safe ceiling before context starts hurting quality.
 LLM_BATCH_SIZE = 50
+# Cap on concurrent entity/predicate-resolution LLM calls.  Previously one thread per batch
+# (unbounded), which on a large document means hundreds of simultaneous requests -> 429s ->
+# every failed batch silently treated as "new entity" (duplicate nodes).
+LLM_MAX_WORKERS = int(os.getenv("REFINE_LLM_MAX_WORKERS", "8"))
+LLM_MAX_ATTEMPTS = int(os.getenv("REFINE_LLM_MAX_ATTEMPTS", "4"))
+_TRANSIENT_MARKERS = (
+    "429", "rate limit", "rate_limit", "too many", "timeout", "timed out", "overloaded",
+    "temporarily", "connection", "502", "503", "504", "500", "internal server",
+)
 # Upsert chunk sizes
 EVIDENCE_UPSERT_CHUNK_SIZE = 10
 DEFAULT_UPSERT_CHUNK_SIZE = 50
@@ -426,24 +436,18 @@ class TripleRefiner:
         return response.data[0].embedding
 
     def _get_embeddings_batch(self, texts: List[str], _attempt: int = 1) -> List[List[float]]:
-        """Embed texts in batches of 100 (OpenAI limit), with outer retry."""
+        """Embed texts in batches of 100 (OpenAI limit)."""
+        # Each batch is already retried with backoff by @retry on _get_embeddings_batch_chunk.  An extra
+        # outer retry here would restart at batch 0 and re-pay for batches that succeeded,
+        # so a failure after the per-batch retries is simply raised.
         client = get_embedding_client()
         texts  = [t if t.strip() else " " for t in texts]
-        result = []
-        try:
-            for i in range(0, len(texts), 100):
-                result.extend(self._get_embeddings_batch_chunk(client, texts[i:i + 100]))
-                if i + 100 < len(texts):
-                    time.sleep(1)  # inter-batch delay to avoid rate limits
-            return result
-        except Exception as e:
-            if _attempt < 5:
-                wait = min(2 ** _attempt * 5, 60)
-                print(f"  ⚠️  Embedding batch failed (attempt {_attempt}/5): {e}")
-                print(f"     Retrying in {wait}s...")
-                time.sleep(wait)
-                return self._get_embeddings_batch(texts, _attempt=_attempt + 1)
-            raise
+        result: List[List[float]] = []
+        for i in range(0, len(texts), 100):
+            result.extend(self._get_embeddings_batch_chunk(client, texts[i:i + 100]))
+            if i + 100 < len(texts):
+                time.sleep(1)  # inter-batch delay to avoid rate limits
+        return result
 
     @retry(
         retry=retry_if_exception_type(Exception),
@@ -456,24 +460,18 @@ class TripleRefiner:
         return [item.embedding for item in response.data]
 
     def _get_evidence_embeddings_batch(self, texts: List[str], _attempt: int = 1) -> List[List[float]]:
-        """Embed evidence texts with the larger evidence model, with outer retry."""
+        """Embed evidence texts with the larger evidence model, in batches of 100."""
+        # Each batch is already retried with backoff by @retry on _get_evidence_embeddings_batch_chunk.  An extra
+        # outer retry here would restart at batch 0 and re-pay for batches that succeeded,
+        # so a failure after the per-batch retries is simply raised.
         client = get_embedding_client()
         texts  = [t if t.strip() else " " for t in texts]
-        result = []
-        try:
-            for i in range(0, len(texts), 100):
-                result.extend(self._get_evidence_embeddings_batch_chunk(client, texts[i:i + 100]))
-                if i + 100 < len(texts):
-                    time.sleep(1)  # inter-batch delay to avoid rate limits
-            return result
-        except Exception as e:
-            if _attempt < 5:
-                wait = min(2 ** _attempt * 5, 60)
-                print(f"  ⚠️  Evidence embedding batch failed (attempt {_attempt}/5): {e}")
-                print(f"     Retrying in {wait}s...")
-                time.sleep(wait)
-                return self._get_evidence_embeddings_batch(texts, _attempt=_attempt + 1)
-            raise
+        result: List[List[float]] = []
+        for i in range(0, len(texts), 100):
+            result.extend(self._get_evidence_embeddings_batch_chunk(client, texts[i:i + 100]))
+            if i + 100 < len(texts):
+                time.sleep(1)  # inter-batch delay to avoid rate limits
+        return result
 
     @retry(
         retry=retry_if_exception_type(Exception),
@@ -759,8 +757,16 @@ class TripleRefiner:
             system_msg = self._predicate_system_msg if is_predicate else self._entity_system_msg
             llm        = self._predicate_llm        if is_predicate else self._entity_llm
             messages   = [system_msg, self._HumanMessage(content=user_message)]
-            response   = llm.invoke(messages)
-            return response.content
+            for attempt in range(1, LLM_MAX_ATTEMPTS + 1):
+                try:
+                    return llm.invoke(messages).content
+                except Exception as e:
+                    transient = any(m in str(e).lower() for m in _TRANSIENT_MARKERS)
+                    if attempt >= LLM_MAX_ATTEMPTS or not transient:
+                        raise
+                    wait = min(2 ** attempt, 30)
+                    print(f"Warning: transient LLM error ({str(e)[:80]}); retry in {wait}s")
+                    time.sleep(wait)
         except Exception as e:
             print(f"Warning: Failed to get LLM response: {e}")
             return '{"canonical": null, "canonical_id": null, "synonyms": [], "reasoning": "LLM error"}'
@@ -888,8 +894,8 @@ class TripleRefiner:
 
         # ── Fire all chunks concurrently ──────────────────────────────────────
         results: Dict[str, Dict[str, Any]] = {}
-        # Number of workers == number of chunks: every chunk runs in parallel.
-        with ThreadPoolExecutor(max_workers=n_chunks) as executor:
+        # Bounded concurrency (REFINE_LLM_MAX_WORKERS) instead of one thread per chunk.
+        with ThreadPoolExecutor(max_workers=max(1, min(n_chunks, LLM_MAX_WORKERS))) as executor:
             futures = {executor.submit(_call_chunk, chunk): chunk for chunk in chunks}
             for future in as_completed(futures):
                 chunk = futures[future]
