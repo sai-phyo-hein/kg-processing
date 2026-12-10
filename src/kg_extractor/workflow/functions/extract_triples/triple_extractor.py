@@ -10,6 +10,8 @@ which runs after this node and before refinement.
 
 import json
 import os
+import random
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,7 +31,10 @@ from kg_extractor.utils.prompts import (
     TRIPLE_EXTRACTION_COMPACT_SYSTEM_PROMPT,
     create_triple_extraction_user_message,
 )
-from kg_extractor.utils.llm_response_parser import parse_triple_extraction_response
+from kg_extractor.utils.llm_response_parser import (
+    parse_json_with_repair,
+    parse_triple_extraction_response,
+)
 from kg_extractor.workflow.functions.extract_triples.compact_format import (
     has_compact_records,
     parse_compact_response,
@@ -54,6 +59,39 @@ TRIPLE_OUTPUT_FORMAT = os.getenv("TRIPLE_OUTPUT_FORMAT", "compact").strip().lowe
 COMPACT_MAX_OUTPUT_TOKENS = int(os.getenv("TRIPLET_MAX_OUTPUT_TOKENS", "4096"))
 COMPACT_MAX_SPLIT_DEPTH = 6
 JSON_MAX_OUTPUT_TOKENS = 24000
+
+# Transient LLM errors (rate limit / overload / network) are retried with backoff so a
+# throttled chunk is not silently saved with zero triples.
+LLM_MAX_ATTEMPTS = int(os.getenv("TRIPLET_LLM_MAX_ATTEMPTS", "4"))
+_TRANSIENT_MARKERS = (
+    "429", "rate limit", "rate_limit", "too many", "timeout", "timed out", "overloaded",
+    "temporarily", "connection", "502", "503", "504", "500", "internal server",
+)
+
+
+def _is_transient(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(m in msg for m in _TRANSIENT_MARKERS)
+
+
+def _failed_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Chunk results that carry an ``error`` (their triples may be missing or partial)."""
+    return [c for c in chunks if c.get("error")]
+
+
+def _alert_failed_chunks(chunks: List[Dict[str, Any]]) -> List[int]:
+    """Print a loud, run-level alert listing chunks whose extraction failed; return their ids."""
+    failed = _failed_chunks(chunks)
+    ids = [c.get("chunk_id") for c in failed]
+    if failed:
+        bar = "!" * 70
+        print(f"\n{bar}\n"
+              f"ALERT: triple extraction FAILED or is INCOMPLETE for {len(failed)} of "
+              f"{len(chunks)} chunk(s): {ids}\n"
+              f"These chunks have missing/partial triples. Re-extract them one at a time "
+              f"with the single-chunk (chunk_id) mode, e.g. chunk_id={ids[0]}.\n"
+              f"First error: {failed[0].get('error')}\n{bar}\n")
+    return ids
 
 
 class TripleExtractor:
@@ -190,8 +228,11 @@ class TripleExtractor:
         # Number the content lines for LLM input
         numbered_content, original_lines = self._number_chunk_content(content)
 
+        errors: List[str] = []
         if self.output_format == "compact":
-            triples = self._extract_compact(original_lines, 0, len(original_lines), source_file, chunk_id)
+            triples = self._extract_compact(
+                original_lines, 0, len(original_lines), source_file, chunk_id, errors=errors
+            )
         else:
             # Create user message with numbered content
             user_message = create_triple_extraction_user_message(
@@ -199,11 +240,29 @@ class TripleExtractor:
             )
 
             # Get LLM response (stateless call)
-            response = self._get_llm_response(user_message)
+            response, finish = self._get_llm_response_with_finish(
+                TRIPLE_EXTRACTION_SYSTEM_PROMPT, user_message
+            )
 
-            # Parse response to extract triples and metadata
-            parsed_data = self._parse_llm_response(response)
-            triples = parsed_data.get("discovered_triples", [])
+            # Parse the response, keeping whatever triples it yields, but never let a
+            # failure pass silently: any problem is recorded in `errors` and surfaces as
+            # chunk["error"] + a run-level alert.  NOTE: parse_json_with_repair does not
+            # close truncated JSON, so a response cut off at the token limit yields zero
+            # triples for the chunk -- this alert is the only signal on the JSON path.
+            triples = []
+            if finish == "error":
+                errors.append(f"LLM call failed: {response}")
+            else:
+                if finish == "length":
+                    errors.append("response truncated at the output-token limit (JSON incomplete)")
+                if not (response or "").strip():
+                    errors.append("empty response")
+                else:
+                    parsed = parse_json_with_repair(response)
+                    if not parsed or "discovered_triples" not in parsed:
+                        errors.append("unparseable response (no discovered_triples JSON)")
+                    else:
+                        triples = self._parse_llm_response(response).get("discovered_triples", [])
 
         # Post-process: resolve evidence_lines -> evidence_quote from source
         triples = self._resolve_evidence_lines(triples, original_lines)
@@ -212,10 +271,15 @@ class TripleExtractor:
         # done here.  It runs in the dedicated translate_triples pipeline node
         # (see workflow/functions/translate_triples/translator.py), which
         # translates every chunk that has triples.
-        return {
+        result = {
             "chunk_id": chunk_id,
             "triples": triples,
         }
+        if errors:
+            # Same "error" key the outer pool already writes for a failed chunk, so the
+            # chunk can be found and re-extracted with the single-chunk (chunk_id) mode.
+            result["error"] = "; ".join(errors)[:500]
+        return result
 
     def _extract_compact(
         self,
@@ -225,6 +289,7 @@ class TripleExtractor:
         source_file: str,
         chunk_id: int,
         depth: int = 0,
+        errors: List[str] = None,
     ) -> List[Dict[str, Any]]:
         """Compact-format extraction of ``original_lines[lo:hi]`` with split-and-retry.
 
@@ -246,11 +311,17 @@ class TripleExtractor:
         )
         truncated = finish == "length"
 
+        if finish == "error":
+            # LLM call failed even after retries: do not pretend the piece was empty.
+            if errors is not None:
+                errors.append(f"lines {lo + 1}-{hi}: {response}")
+            return []
+
         if truncated and (hi - lo) > 1 and depth < COMPACT_MAX_SPLIT_DEPTH:
             mid = lo + (hi - lo) // 2
             return (
-                self._extract_compact(original_lines, lo, mid, source_file, chunk_id, depth + 1)
-                + self._extract_compact(original_lines, mid, hi, source_file, chunk_id, depth + 1)
+                self._extract_compact(original_lines, lo, mid, source_file, chunk_id, depth + 1, errors)
+                + self._extract_compact(original_lines, mid, hi, source_file, chunk_id, depth + 1, errors)
             )
 
         if truncated:
@@ -270,19 +341,35 @@ class TripleExtractor:
             print(f"  chunk {chunk_id}: {skipped} malformed compact record(s) skipped")
         return triples
 
+    def _invoke_with_retry(self, messages):
+        """``self._llm.invoke`` with exponential backoff on transient errors only."""
+        for attempt in range(1, LLM_MAX_ATTEMPTS + 1):
+            try:
+                return self._llm.invoke(messages)
+            except Exception as e:
+                if attempt >= LLM_MAX_ATTEMPTS or not _is_transient(e):
+                    raise
+                wait = min(2 ** attempt, 30) + random.random()
+                print(f"Warning: transient LLM error ({str(e)[:80]}); retry {attempt}/"
+                      f"{LLM_MAX_ATTEMPTS - 1} in {wait:.0f}s")
+                time.sleep(wait)
+
     def _get_llm_response_with_finish(self, system_prompt: str, user_message: str) -> tuple:
-        """Thread-safe LLM call that also returns the finish reason (``"length"`` = truncated)."""
+        """Thread-safe LLM call that also returns the finish reason (``"length"`` = truncated).
+
+        On a failure that survives retries returns ``(<error text>, "error")``.
+        """
         from langchain_core.messages import HumanMessage, SystemMessage
 
         try:
-            response = self._llm.invoke(
+            response = self._invoke_with_retry(
                 [SystemMessage(content=system_prompt), HumanMessage(content=user_message)]
             )
             meta = getattr(response, "response_metadata", None) or {}
             return response.content, meta.get("finish_reason")
         except Exception as e:
             print(f"Warning: Failed to get LLM response: {e}")
-            return "", "error"
+            return str(e), "error"
 
     def _get_llm_response(self, user_message: str) -> str:
         """Thread-safe LLM call (E1 fix).
@@ -304,7 +391,7 @@ class TripleExtractor:
                 SystemMessage(content=TRIPLE_EXTRACTION_SYSTEM_PROMPT),
                 HumanMessage(content=user_message),
             ]
-            response = self._llm.invoke(messages)
+            response = self._invoke_with_retry(messages)
             return response.content
         except Exception as e:
             print(f"Warning: Failed to get LLM response: {e}")
@@ -431,6 +518,7 @@ class TripleExtractor:
             "source_file": str(output_file),
             "total_chunks": len(triple_results),
             "total_triples": total_triples,
+            "failed_chunk_ids": _alert_failed_chunks(triple_results),
             "llm_provider": self.llm_provider,
             "llm_model": self.llm_model,
             "chunks": triple_results,
@@ -523,6 +611,7 @@ def extract_triples_from_chunks(
             existing["total_triples"] = sum(
                 len(c.get("triples", [])) for c in existing_chunks
             )
+            existing["failed_chunk_ids"] = _alert_failed_chunks(existing_chunks)
             existing["llm_provider"] = llm_provider
             existing["llm_model"] = llm_model
             with open(output_path, "w", encoding="utf-8") as f:

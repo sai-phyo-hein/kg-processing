@@ -400,3 +400,135 @@ def test_compact_matches_json_path_and_is_smaller(monkeypatch, tmp_path):
     print(f"\nmodel output chars  compact={compact_llm.answer_chars}  json={json_llm.answer_chars}  "
           f"ratio={ratio:.2f}  (characters, a proxy for tokens)")
     assert ratio < 0.5
+
+
+# --------------------------------------------------------------------------- #
+# Retry / failure surfacing
+# --------------------------------------------------------------------------- #
+
+class _FlakyLLM(_OracleLLM):
+    """Raises `exc` for the first `fail_n` calls, then behaves like the oracle."""
+
+    def __init__(self, exc, fail_n):
+        super().__init__("compact")
+        self.exc, self.fail_n, self.attempts = exc, fail_n, 0
+
+    def invoke(self, messages):
+        self.attempts += 1
+        if self.attempts <= self.fail_n:
+            raise self.exc
+        return super().invoke(messages)
+
+
+def _extract_one(monkeypatch, llm):
+    monkeypatch.setitem(
+        sys.modules, "kg_extractor.workflow.functions.extract_triples.compact_format", cf)
+    te = _import_extractor(monkeypatch, llm)
+    monkeypatch.setattr(te.time, "sleep", lambda s: None)   # no real backoff in tests
+    ex = te.TripleExtractor(output_format="compact")
+    chunks, expected = generate_thai_document()
+    return ex._extract_triples_from_single_chunk(chunks[1], "survey.md"), llm
+
+
+def test_rate_limit_is_retried_not_lost(monkeypatch):
+    res, llm = _extract_one(monkeypatch, _FlakyLLM(RuntimeError("Error 429: rate limit"), fail_n=2))
+    assert "error" not in res and len(res["triples"]) == len(_GROUPS)
+    assert llm.attempts == 3
+
+
+def test_permanent_failure_is_flagged_not_silent(monkeypatch):
+    res, llm = _extract_one(monkeypatch, _FlakyLLM(RuntimeError("401 invalid api key"), fail_n=99))
+    assert res["triples"] == [] and "401" in res["error"]
+    assert llm.attempts == 1                                  # non-transient: no pointless retries
+
+
+# --------------------------------------------------------------------------- #
+# JSON fallback path: failures must raise an alert, not pass silently
+# --------------------------------------------------------------------------- #
+
+_GOOD_JSON = ('{"discovered_triples": [{"subject": {"name": "ก", "label": "A"}, "predicate": "ทำ", '
+              '"object": {"name": "ข", "label": "B"}, "properties": {"label": "X", '
+              '"evidence_lines": {"start": 1, "end": 3}}}]}')
+
+
+class _CannedLLM:
+    def __init__(self, text=None, finish="stop", exc=None):
+        self.text, self.finish, self.exc = text, finish, exc
+
+    def invoke(self, messages):
+        if self.exc:
+            raise self.exc
+        return _Msg(self.text, self.finish)
+
+
+def _json_chunk(monkeypatch, llm):
+    monkeypatch.setitem(
+        sys.modules, "kg_extractor.workflow.functions.extract_triples.compact_format", cf)
+    te = _import_extractor(monkeypatch, llm)
+    monkeypatch.setattr(te.time, "sleep", lambda s: None)
+    ex = te.TripleExtractor(output_format="json")
+    return ex._extract_triples_from_single_chunk({"chunk_id": 4, "content": "a\nb\nc\nd"}, "d.md")
+
+
+def test_json_path_valid_answer_has_no_error(monkeypatch):
+    res = _json_chunk(monkeypatch, _CannedLLM(_GOOD_JSON))
+    assert len(res["triples"]) == 1 and "error" not in res
+
+
+def test_json_path_failed_call_is_flagged(monkeypatch):
+    res = _json_chunk(monkeypatch, _CannedLLM(exc=RuntimeError("401 invalid api key")))
+    assert res["triples"] == [] and "LLM call failed" in res["error"]
+
+
+@pytest.mark.parametrize("text", ["I'll process this document and extract...", "", "   "])
+def test_json_path_garbage_or_empty_is_flagged(monkeypatch, text):
+    res = _json_chunk(monkeypatch, _CannedLLM(text))
+    assert res["triples"] == [] and res["error"]
+
+
+def test_json_path_truncation_is_flagged(monkeypatch):
+    # The repo's JSON repair cannot close a cut-off object, so the chunk yields no triples;
+    # the point of the alert is that this is no longer silent.
+    cut = _GOOD_JSON[:-2] + ', {"subject": {"name": "ค'      # model stopped mid-object
+    res = _json_chunk(monkeypatch, _CannedLLM(cut, finish="length"))
+    assert "truncated" in res["error"]
+
+
+class _HalfBrokenLLM(_OracleLLM):
+    """Chunk 2 (the table rows) always fails; chunk 1 is answered normally."""
+
+    def invoke(self, messages):
+        if "มีค่าเท่ากับ" in messages[-1].content:
+            raise RuntimeError("401 invalid api key")
+        return super().invoke(messages)
+
+
+@pytest.mark.parametrize("fmt", ["compact", "json"])
+def test_run_level_alert_and_failed_chunk_ids(monkeypatch, tmp_path, capsys, fmt):
+    monkeypatch.setitem(
+        sys.modules, "kg_extractor.workflow.functions.extract_triples.compact_format", cf)
+    te = _import_extractor(monkeypatch, _HalfBrokenLLM(fmt))
+    monkeypatch.setattr(te.time, "sleep", lambda s: None)
+    chunks, _ = generate_thai_document()
+    out = te.extract_triples_from_chunks(
+        chunks, source_file="survey.md", output_dir=str(tmp_path), max_workers=1)
+
+    data = json.loads(Path(out).read_text(encoding="utf-8"))
+    assert data["failed_chunk_ids"] == [2]
+    by_id = {c["chunk_id"]: c for c in data["chunks"]}
+    assert "error" not in by_id[1] and by_id[1]["triples"]  # healthy chunk untouched
+    assert by_id[2]["error"] and by_id[2]["triples"] == []
+
+    printed = capsys.readouterr().out
+    assert "ALERT" in printed and "[2]" in printed
+
+    # single-chunk re-extraction mode refreshes failed_chunk_ids (still failing -> still listed)
+    out2 = te.extract_triples_from_chunks(
+        chunks, source_file="survey.md", output_dir=str(tmp_path), chunk_id=2)
+    assert json.loads(Path(out2).read_text(encoding="utf-8"))["failed_chunk_ids"] == [2]
+
+
+def test_no_alert_when_everything_succeeds(monkeypatch, tmp_path, capsys):
+    data, _, _ = _run_pipeline(monkeypatch, tmp_path, _OracleLLM("compact"))
+    assert data["failed_chunk_ids"] == []
+    assert "ALERT" not in capsys.readouterr().out
