@@ -1,6 +1,8 @@
 """Neo4j integration module for knowledge graph storage."""
 
+import hashlib
 import json
+import re
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -10,6 +12,74 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from kg_extractor.workflow.functions.build_graph.schema_parser import get_schema_parser
+
+
+def _neo4j_safe(value: Any) -> Any:
+    """Coerce a value to something Neo4j accepts as a property.
+
+    Neo4j properties must be primitives or homogeneous lists of primitives; nested maps
+    raise at write time.  Maps / mixed lists are stored as JSON text.
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (list, tuple)) and all(
+        isinstance(v, (str, int, float, bool)) for v in value
+    ) and len({type(v) for v in value}) <= 1:
+        return list(value)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _flatten_attributes(attrs: Optional[Dict[str, Any]], prefix: str) -> Dict[str, Any]:
+    """Flatten ``relationship_attributes`` into ``<prefix><key>`` edge properties.
+
+    ``relationship_attributes`` (value, reference_year, period, ...) sit next to
+    ``properties`` in a triple, so they were never written to the graph.  They are stored
+    as plain, queryable properties (``attr_value``, ``attr_reference_year``;
+    ``attr_en_*`` for the English translation).  Values stay verbatim strings.
+    """
+    out: Dict[str, Any] = {}
+    for key, value in (attrs or {}).items():
+        if value is None or value == "":
+            continue
+        out[prefix + re.sub(r"\W", "_", str(key))] = _neo4j_safe(value)
+    return out
+
+
+def _triple_id(source_id: str, edge_type: str, target_id: str,
+               community_id: Optional[str], attrs: Optional[Dict[str, Any]]) -> str:
+    """Stable id of one FACT: same (subject, predicate, object, community, attributes).
+
+    Used as the relationship's identity.  The same fact seen in several chunks collapses
+    to one edge, while the same subject/predicate/object with a different value (another
+    year, another figure) is a different edge instead of being silently dropped.  It is
+    also the key to store on the evidence side to link an edge to its quote.
+    """
+    payload = json.dumps(
+        [source_id, edge_type, target_id, community_id or "",
+         sorted((str(k), str(v)) for k, v in (attrs or {}).items())],
+        ensure_ascii=False,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
+
+
+def _group_relationships(relationships: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merge relationship records that are the same fact into one, accumulating provenance."""
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for rel in relationships:
+        existing = grouped.get(rel["triple_id"])
+        chunk_id = rel["edge_props"].get("chunk_id")
+        if existing is None:
+            rec = dict(rel)
+            rec["edge_props"] = dict(rel["edge_props"])
+            rec["edge_props"]["chunk_ids"] = [chunk_id] if chunk_id is not None else []
+            rec["edge_props"]["support_count"] = 1
+            grouped[rel["triple_id"]] = rec
+        else:
+            props = existing["edge_props"]
+            props["support_count"] += 1
+            if chunk_id is not None and chunk_id not in props["chunk_ids"]:
+                props["chunk_ids"].append(chunk_id)
+    return list(grouped.values())
 
 
 class Neo4jGraphBuilder:
@@ -195,6 +265,11 @@ class Neo4jGraphBuilder:
             return 0
 
         with self.driver.session() as session:
+            # Identity = triple_id (subject, predicate, object, community, attributes).
+            # Properties are applied on create AND on match, so re-running refreshes them
+            # (previously on-create only: a repeated fact kept the FIRST chunk's values and
+            # every later one was silently discarded).  updated_at is set by Cypher; it used
+            # to be passed as the literal string "datetime()".
             query = """
             UNWIND $relationships_data AS rel
             MATCH (source:Entity {canonical_id: rel.source_id})
@@ -202,10 +277,12 @@ class Neo4jGraphBuilder:
             CALL apoc.merge.relationship(
                 source,
                 rel.edge_type,
-                {},
+                {triple_id: rel.triple_id},
                 rel.edge_props,
-                target
+                target,
+                rel.edge_props
             ) YIELD rel as relationship
+            SET relationship.updated_at = datetime()
             RETURN count(relationship) as count
             """
 
@@ -286,18 +363,29 @@ class Neo4jGraphBuilder:
                     # Evidence fields (evidence_quote, evidence_quote_en, causal_link) are stored in
                     # Qdrant's evidence_registry collection and excluded here.
                     edge_props = {
-                        key: value
+                        key: _neo4j_safe(value)
                         for key, value in triple["properties"].items()
                         if key not in self._EVIDENCE_KEYS
                     }
 
-                    # Add metadata
+                    # relationship_attributes (value, reference_year, period, ...) live next
+                    # to "properties" in a triple; store them as queryable attr_* properties.
+                    rel_attrs = triple.get("relationship_attributes")
+                    edge_props.update(_flatten_attributes(rel_attrs, "attr_"))
+                    edge_props.update(
+                        _flatten_attributes(triple.get("relationship_attributes_en"), "attr_en_")
+                    )
+
+                    # Add metadata (updated_at is set in Cypher, not here)
                     edge_props["chunk_id"] = chunk_id
-                    edge_props["updated_at"] = "datetime()"
 
                     # Collect relationship data with all triple properties
                     if source_canonical_id and target_canonical_id:
                         relationships_data.append({
+                            "triple_id": _triple_id(
+                                source_canonical_id, predicate_name, target_canonical_id,
+                                triple["properties"].get("community_id"), rel_attrs,
+                            ),
                             "source_id": source_canonical_id,
                             "source_type": source_type,
                             "target_id": target_canonical_id,
@@ -318,11 +406,12 @@ class Neo4jGraphBuilder:
                 "Entity",
             )
 
-        # Batch create all relationships
+        # Batch create all relationships; identical facts from several chunks become one
+        # edge that records every chunk_id.
         if relationships_data:
-            stats["relationships_created"] = self._batch_create_relationships(
-                relationships_data,
-            )
+            grouped = _group_relationships(relationships_data)
+            stats["triples_seen"] = len(relationships_data)
+            stats["relationships_created"] = self._batch_create_relationships(grouped)
 
         return stats
 
