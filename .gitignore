@@ -61,6 +61,8 @@ Thumbs.db
 
 *.log
 
+# Raw folder
+data/
 
 # Processin files
 *.pdf
