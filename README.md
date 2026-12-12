@@ -186,6 +186,98 @@ cp .env.example .env
 # SYNTHESIZER_MODEL=
 ```
 
+### Qdrant Registries (manual setup)
+
+Entity resolution keeps its state in five Qdrant collections, defined by the specs in
+`registry_info/*.json`. **Only `ci_metadata_registry` is created automatically** (by the
+metadata step). The other four must exist before triple refinement runs, otherwise the
+refiner stops with `Collection '<name>' ... does not exist ... Create it before running the
+refiner`. Nothing else in the repo creates them, so use this section for a first-time setup
+or to restore after a wipe.
+
+**Settings** (all collections: Cosine distance, float32, `on_disk` false, HNSW `m=24`,
+`ef_construct=256`, `payload_m=24`; optimizer `indexing_threshold=100`):
+
+| Collection | Dense vectors (size) | Sparse vectors | Payload indexes |
+|---|---|---|---|
+| `ci_entity_registry` | `entity_en`, `entity_th` (1536) | none used | `is_canonical` (bool) |
+| `ci_predicate_registry` | `predicate_en`, `predicate_th` (1536) | none used | `is_canonical` (bool), `community_id` (keyword) |
+| `ci_label_registry` | `label`, `label_th` (1536) | none used | `is_canonical` (bool) |
+| `ci_evidence_registry` | `evidence_quote_en`, `evidence_quote_th` (**3072**) | `evidence_vector_en`, `evidence_vector_th` | `community_id`, `chunk_id` (both keyword) |
+| `ci_metadata_registry` | `metadata` (1536) | `metadata_vector` (index on disk) | none |
+
+Notes:
+- The JSON `vector_name` is a naming root, not always a real vector: the entity collection
+  has `entity_en` and `entity_th`, not `entity`. Label is the exception (`label` is its English vector).
+- Sparse vectors are only written and queried for the evidence registry. The JSON also names
+  sparse vectors for entity, predicate and label, but nothing uses them.
+- Payload indexes are created by the refiner itself on every run, so you do not need to create
+  them by hand.
+- Not recorded anywhere in the repo, so the script below **assumes** them: `on_disk_payload=True`
+  and on-disk sparse indexes (matching what the metadata step uses). Neither affects results.
+- The evidence registry's vectors are 3072-d because it uses the larger embedding model;
+  the other registries are 1536-d. A dimension mismatch makes every upsert fail.
+
+**Create the missing collections** (derives everything from `registry_info/*.json`, skips
+collections that already exist, never deletes anything). Run it from the repository root with
+`QDRANT_URL` and `QDRANT_API_KEY` set:
+
+```python
+import json, os
+from pathlib import Path
+from qdrant_client import QdrantClient, models as qm
+
+client = QdrantClient(url=os.environ["QDRANT_URL"], api_key=os.environ["QDRANT_API_KEY"])
+
+for path in sorted(Path("registry_info").glob("*.json")):
+    spec = json.loads(path.read_text())
+    if spec["triple_role"] == "metadata":
+        continue  # created automatically by the metadata step
+    name, vc = spec["collection_name"], spec["vector_config"]
+    if client.collection_exists(name):
+        print("exists, skipped:", name)
+        continue
+
+    base = spec.get("vector_name", path.stem)
+    dense = {spec.get("vector_name_en", base), spec.get("vector_name_th", f"{base}_th")}
+    sparse = [spec[k] for k in ("sparse_vector_name_en", "sparse_vector_name_th") if k in spec]
+
+    client.create_collection(
+        collection_name=name,
+        vectors_config={
+            v: qm.VectorParams(
+                size=vc["size"],
+                distance=qm.Distance(vc["distance"]),
+                datatype=qm.Datatype(vc["datatype"]),
+                on_disk=vc["on_disk"],
+                hnsw_config=qm.HnswConfigDiff(**vc["hnsw_config"]),
+            )
+            for v in sorted(dense)
+        },
+        sparse_vectors_config={
+            s: qm.SparseVectorParams(index=qm.SparseIndexParams(on_disk=True)) for s in sparse
+        } or None,
+        on_disk_payload=True,
+        optimizers_config=qm.OptimizersConfigDiff(indexing_threshold=100),
+    )
+    print("created:", name)
+```
+
+**After a wipe:**
+1. If the collections still exist and only their points are gone (what `helpers/danger_reset.py`
+   does), do not recreate them. Check the real settings first with
+   `client.get_collection("ci_entity_registry")`; they are more authoritative than this table.
+2. If the collections were deleted, run the script above. If you have Qdrant snapshots, restoring
+   one is better, since it also brings back the data.
+3. The registries are derived data. Re-run refinement for each document to repopulate the
+   entity, predicate, label and evidence registries, and the metadata step for the metadata registry:
+   ```bash
+   uv run kg-extractor document.pdf --refine-triples
+   ```
+   This needs each document's `output/<filename>_triples*.json` files to still exist.
+   Entity and evidence points use deterministic IDs (name or quote plus community), so re-running
+   a document updates its existing entries rather than adding duplicates.
+
 ## Usage
 
 ### Quick Start
