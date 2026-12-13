@@ -15,6 +15,19 @@ from neo4j import GraphDatabase
 load_dotenv()
 
 
+
+def rel_type_pattern(relationship_types: List[str]) -> str:
+    """Cypher type filter for any of the given relationship types: ``:`A`|`B```.
+
+    ``:A:B`` would mean "both A and B" (never true for one relationship), and predicates are
+    free text (Thai, spaces), so every name is backtick-escaped.
+    """
+    names = [t.strip() for t in relationship_types if t and t.strip()]
+    if not names:
+        return ""
+    return ":" + "|".join("`" + n.replace("`", "``") + "`" for n in names)
+
+
 class Neo4jToolsManager:
     """Manager for Neo4j tools with shared driver and utilities."""
 
@@ -171,7 +184,7 @@ class Neo4jToolsManager:
         # Build pattern for expansion
         rel_filter = ""
         if relationship_types:
-            rel_filter = f":{':'.join(relationship_types)}"
+            rel_filter = rel_type_pattern(relationship_types)
 
         if depth == 1:
             cypher_parts.append(f"MATCH (start)-[r{rel_filter}]-(connected)")

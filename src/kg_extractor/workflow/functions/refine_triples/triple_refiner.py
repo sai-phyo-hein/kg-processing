@@ -1729,6 +1729,10 @@ class TripleRefiner:
                     "properties": triple.get("properties", {}),
                     "chunk_id":   chunk_id,
                 }
+                # Registry id of the canonical predicate; the graph builder stores it on the
+                # edge as ``canonical_id`` so predicate-id filters in the reasoning layer work.
+                if refined_predicate.get("canonical_id"):
+                    refined_triple["predicate_canonical_id"] = refined_predicate["canonical_id"]
 
                 # Bilingual metadata
                 if refined_subject.get("name_en"):

@@ -213,10 +213,16 @@ Notes:
   sparse vectors for entity, predicate and label, but nothing uses them.
 - Payload indexes are created by the refiner itself on every run, so you do not need to create
   them by hand.
+- The evidence registry's sparse vectors need `modifier=idf` (stated in `utils/sparse_vectors.py`;
+  the helper script sets it, the inline script below does not, so prefer the helper).
 - Not recorded anywhere in the repo, so the script below **assumes** them: `on_disk_payload=True`
   and on-disk sparse indexes (matching what the metadata step uses). Neither affects results.
 - The evidence registry's vectors are 3072-d because it uses the larger embedding model;
   the other registries are 1536-d. A dimension mismatch makes every upsert fail.
+
+**Quickest way:** `uv run python helpers/setup_qdrant_collections.py` (add `--dry-run` to preview,
+`--verify` to compare existing collections with the specs; it never deletes or alters anything).
+The inline script below does the same thing.
 
 **Create the missing collections** (derives everything from `registry_info/*.json`, skips
 collections that already exist, never deletes anything). Run it from the repository root with

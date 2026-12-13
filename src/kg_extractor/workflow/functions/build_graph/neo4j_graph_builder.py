@@ -379,6 +379,11 @@ class Neo4jGraphBuilder:
                     # Add metadata (updated_at is set in Cypher, not here)
                     edge_props["chunk_id"] = chunk_id
 
+                    # Canonical predicate id (Qdrant predicate_registry); queried by the
+                    # reasoning layer as r.canonical_id.  Not part of triple_id.
+                    if triple.get("predicate_canonical_id"):
+                        edge_props["canonical_id"] = triple["predicate_canonical_id"]
+
                     # Collect relationship data with all triple properties
                     if source_canonical_id and target_canonical_id:
                         relationships_data.append({

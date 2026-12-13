@@ -169,3 +169,46 @@ def test_nested_property_values_are_made_neo4j_safe(builder):
 def test_stats_report_triples_seen_and_edges_written(builder):
     stats = _build(builder, {1: [_triple(1, "120 คน")], 2: [_triple(2, "120 คน")]})
     assert stats["triples_seen"] == 2 and stats["relationships_created"] == 1
+
+
+def test_predicate_canonical_id_is_stored_on_the_edge(builder):
+    tr = _triple(1, "120 คน")
+    tr["predicate_canonical_id"] = "pred-uuid-1"
+    _build(builder, {1: [tr]})
+    assert _rels(builder)[0]["edge_props"]["canonical_id"] == "pred-uuid-1"
+
+
+def test_edge_without_predicate_id_has_no_canonical_id_and_same_triple_id(builder):
+    a = _triple(1, "120 คน")
+    b = _triple(1, "120 คน")
+    b["predicate_canonical_id"] = "pred-uuid-1"
+    _build(builder, {1: [a]})
+    first = _rels(builder)[0]
+    builder.driver.log.clear()
+    _build(builder, {1: [b]})
+    second = _rels(builder)[0]
+    assert "canonical_id" not in first["edge_props"]
+    assert first["triple_id"] == second["triple_id"]      # identity unchanged by the new field
+
+
+def test_relationship_type_filter_is_or_and_escaped(monkeypatch):
+    for name, attrs in (("dotenv", {"load_dotenv": lambda *a, **k: None}),
+                        ("langchain_core", {}), ("langchain_core.tools", {"tool": lambda *a, **k: (lambda f: f)}),
+                        ("neo4j", {"GraphDatabase": object})):
+        monkeypatch.setitem(sys.modules, name, _mod(name, attrs))
+    path = SRC / "kg_reasoning/agents/tools/neo4j_tools.py"
+    spec = importlib.util.spec_from_file_location("neo4j_tools_under_test", path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    f = m.rel_type_pattern
+    assert f([]) == ""
+    assert f(["มีค่าเท่ากับ"]) == ":`มีค่าเท่ากับ`"
+    assert f(["A", " B c "]) == ":`A`|`B c`"
+    assert f(["x`; MATCH (n) DETACH DELETE n //"]) == ":`x``; MATCH (n) DETACH DELETE n //`"
+
+
+def _mod(name, attrs):
+    m = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    return m

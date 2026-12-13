@@ -359,7 +359,7 @@ class QdrantToolsManager:
                     )
 
                     for point in scroll_result[0]:
-                        community_id = point.payload.get("community_id")
+                        community_id = point.payload.get("community_id") or point.payload.get("unique_id")
                         if community_id in community_ids:
                             results.append({
                                 "community_id": community_id,
@@ -388,7 +388,7 @@ class QdrantToolsManager:
 
                     for point in scroll_result[0]:
                         results.append({
-                            "community_id": point.payload.get("community_id"),
+                            "community_id": point.payload.get("community_id") or point.payload.get("unique_id"),
                             "metadata": point.payload,
                         })
 
@@ -422,7 +422,7 @@ class QdrantToolsManager:
                 )
 
                 for point in scroll_result[0]:
-                    community_id = point.payload.get("community_id")
+                    community_id = point.payload.get("community_id") or point.payload.get("unique_id")
                     if community_id:
                         community_ids.add(community_id)
 
@@ -1135,7 +1135,7 @@ class QdrantToolsManager:
                     "predicates": point.payload.get("predicates", []),
                     "evidence_quote": point.payload.get("evidence_quote", ""),
                     "evidence_quote_en": point.payload.get("evidence_quote_en", ""),
-                    "community_id": point.payload.get("community_id"),
+                    "community_id": point.payload.get("community_id") or point.payload.get("unique_id"),
                 })
 
         return results
