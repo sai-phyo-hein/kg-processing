@@ -20,12 +20,13 @@ load_dotenv()
 from kg_extractor.utils.model_setup import CHUNKING_PROVIDER, CHUNKING_MODEL
 from kg_extractor.utils.prompts import create_chunking_prompt
 from kg_extractor.utils.llm_response_parser import parse_chunk_ranges_response
+from kg_extractor.utils.aws_session import try_get_client
 
 # Optional S3 upload of chunk files (boto3). Soft-imported so chunking still
 # runs in environments without boto3 — the upload is a best-effort side-effect.
 try:
-    import boto3
-    from botocore.exceptions import ClientError, NoCredentialsError
+    import boto3  # noqa: F401  (availability check)
+    from botocore.exceptions import BotoCoreError, ClientError
 
     HAS_BOTO3 = True
 except ImportError:  # pragma: no cover
@@ -612,9 +613,8 @@ def upload_chunks_to_s3(
     manifest.json) under the ``<community_id>/`` key prefix, preserving the
     original filenames.
 
-    AWS credentials are read from the environment (``AWS_ACCESS_KEY_ID``,
-    ``AWS_SECRET_ACCESS_KEY``, ``AWS_REGION``) — already loaded at module import
-    via ``load_dotenv()``.
+    AWS credentials come from boto3's normal lookup (``aws login``, SSO or a profile; see
+    ``kg_extractor.utils.aws_session``); ``AWS_PROFILE`` / ``AWS_REGION`` are optional.
 
     Args:
         chunks_dir: Local directory holding the saved chunk files.
@@ -628,14 +628,9 @@ def upload_chunks_to_s3(
         print("⚠️  boto3 not installed — skipping S3 chunk upload")
         return 0
 
-    access_key = os.getenv("AWS_ACCESS_KEY_ID")
-    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-    region = os.getenv("AWS_REGION")
-    if not (access_key and secret_key):
-        print(
-            "⚠️  AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY not set — "
-            "skipping S3 chunk upload"
-        )
+    s3 = try_get_client("s3")
+    if s3 is None:
+        print("⚠️  Skipping S3 chunk upload")
         return 0
 
     if bucket is None:
@@ -647,13 +642,6 @@ def upload_chunks_to_s3(
         print(f"⚠️  No chunk files found in {src_dir} — skipping S3 upload")
         return 0
 
-    s3 = boto3.client(
-        "s3",
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        region_name=region,
-    )
-
     uploaded = 0
     for fp in files:
         key = f"{community_id}/{fp.name}"
@@ -661,7 +649,7 @@ def upload_chunks_to_s3(
             s3.upload_file(str(fp), bucket, key)
             uploaded += 1
             print(f"☁️  Uploaded {fp.name} → s3://{bucket}/{key}")
-        except (ClientError, NoCredentialsError) as e:
+        except (ClientError, BotoCoreError) as e:
             print(f"⚠️  Failed to upload {fp.name} to S3: {e}")
 
     print(
@@ -702,21 +690,12 @@ def get_max_chunk_id_from_s3(
     if not HAS_BOTO3:
         return 0
 
-    access_key = os.getenv("AWS_ACCESS_KEY_ID")
-    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-    region = os.getenv("AWS_REGION")
-    if not (access_key and secret_key):
+    s3 = try_get_client("s3")
+    if s3 is None:
         return 0
 
     if bucket is None:
         bucket = os.getenv("SOURCE_DOC_BUCKET", "document")
-
-    s3 = boto3.client(
-        "s3",
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        region_name=region,
-    )
 
     pattern = re.compile(r"chunk_(\d+)\.txt$")
     prefix = f"{community_id}/"
@@ -737,7 +716,7 @@ def get_max_chunk_id_from_s3(
                 continuation_token = resp.get("NextContinuationToken")
             else:
                 break
-    except (ClientError, NoCredentialsError) as e:
+    except (ClientError, BotoCoreError) as e:
         print(f"⚠️  Could not list S3 chunks for {community_id}: {e}")
         return 0
 

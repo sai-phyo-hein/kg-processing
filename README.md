@@ -186,6 +186,22 @@ cp .env.example .env
 # SYNTHESIZER_MODEL=
 ```
 
+### AWS credentials (no access keys)
+
+S3 (chunk upload and chunk lookup) uses your own AWS sign-in instead of an access key. Install
+AWS CLI v2.32 or newer, then:
+
+```bash
+aws login                      # opens the browser; or: aws sso login --profile NAME
+aws sts get-caller-identity    # confirm who you are
+uv sync                        # installs boto3[crt]; `aws login` credentials need awscrt
+```
+
+Optional in `.env`: `AWS_PROFILE` (if you signed in with `--profile`) and `AWS_REGION`.
+**Remove `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` from `.env`**: keys in the environment
+take priority over your login. `aws login` credentials last up to 12 hours; after that run
+`aws login` again. Without credentials the chunk upload is skipped with a warning.
+
 ### Qdrant Registries (manual setup)
 
 Entity resolution keeps its state in five Qdrant collections, defined by the specs in

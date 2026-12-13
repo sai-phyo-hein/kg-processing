@@ -27,33 +27,26 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    import boto3
-    from botocore.exceptions import ClientError, NoCredentialsError
+    import boto3  # noqa: F401  (availability check)
+    from botocore.exceptions import BotoCoreError, ClientError
     HAS_BOTO3 = True
 except ImportError:
     HAS_BOTO3 = False
 
 
 def _get_s3_client():
-    """Return a boto3 S3 client using env credentials."""
+    """Return a boto3 S3 client using the normal AWS credential lookup (aws login, SSO, profile)."""
     if not HAS_BOTO3:
         raise RuntimeError("boto3 is not installed. Run: pip install boto3")
+    from kg_extractor.utils.aws_session import get_s3_client
 
-    access_key = os.getenv("AWS_ACCESS_KEY_ID")
-    secret_key = os.getenv("AWS_SECRET_ACCESS_KEY")
-    region = os.getenv("AWS_REGION")
+    return get_s3_client()
 
-    if not (access_key and secret_key):
-        raise RuntimeError(
-            "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set in environment"
-        )
 
-    return boto3.client(
-        "s3",
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        region_name=region,
-    )
+def _error_code(e: Exception) -> str:
+    """S3 error code for API errors; the exception name for credential/config errors."""
+    response = getattr(e, "response", None) or {}
+    return response.get("Error", {}).get("Code") or type(e).__name__
 
 
 def _get_bucket() -> str:
@@ -126,8 +119,8 @@ def fetch_s3_chunks(
                 "s3_key": s3_key,
                 "text": text,
             })
-        except ClientError as e:
-            code = e.response["Error"]["Code"]
+        except (ClientError, BotoCoreError) as e:
+            code = _error_code(e)
             results.append({
                 "community_id": community_id,
                 "chunk_id": chunk_id,
@@ -185,8 +178,8 @@ def fetch_surrounding_s3_chunks(
         total_chunks = manifest.get("total_chunks", 0)
         # Chunk IDs in the manifest are 1-based integers
         valid_chunk_ids = {c["chunk_id"] for c in manifest.get("chunks", [])}
-    except ClientError as e:
-        code = e.response["Error"]["Code"]
+    except (ClientError, BotoCoreError) as e:
+        code = _error_code(e)
         print(f"Warning: could not read manifest {manifest_key}: {code} — "
               f"falling back to sequential probe")
         # Fallback: probe sequentially around the anchor
