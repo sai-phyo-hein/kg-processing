@@ -321,7 +321,7 @@ class PreProcessor:
         """
         labels: Dict[str, str] = {}
         label_field_candidates = [
-            "location_village", "location_moo", "village_name", "village",
+            "location_village", "location_moo", "village_name", "village", "subdistrict", "district", "province",
             "moo", "document_title", "name", "title",
         ]
 

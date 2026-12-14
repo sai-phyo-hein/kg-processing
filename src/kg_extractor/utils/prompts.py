@@ -1038,9 +1038,13 @@ def create_metadata_extraction_prompt(content: str, fields: list[str] | None = N
         "document_file_type": 'document_file_type: File type (string, e.g., "PDF", "DOCX")',
         "document_total_pages": "document_total_pages: Total number of pages (integer)",
         "document_content_type": 'document_content_type: Content type (string, e.g., "mixed", "text", "table")',
-        "location_village": "location_village: **MANDATORY** Actual village name in format 'Thai_name (English_name)' like 'บ้านป่าสักยาว (Ban Pa Sak Yao)', NOT the หมู่ number. Extract the full village name starting with 'บ้าน' (string)",
-        "location_moo": 'location_moo: **MANDATORY** หมู่ number (string, e.g., "หมู่ที่ 1") — from the survey report conducted for each หมู่ (village)',
-        "location_country": "location_country: Country name (string) — from the survey report conducted for each หมู่ (village)",
+        "location_village": 'location_village: **MANDATORY** village number (string, e.g., "village1") — from the survey report conducted for each village',
+        "location_moo": 'location_moo: **MANDATORY** หมู่ number (string, e.g., "หมู่ที่ 1") — from the survey report conducted for each หมู่',
+        "location_country": 'location_country: Country name (string) — from the survey report conducted for each หมู่ (village)',
+        "village_name": 'village_name: Name of the village (string, e.g., "บ้านป่าสักยาว (Ban Pa Sak Yao)")',
+        "subdistrict": 'subdistrict: Name of the subdistrict (string, e.g., "ตำบลป่าสักยาว (Tambon Pa Sak Yao)")',
+        "district": 'district: Name of the district (string, e.g., "อำเภอป่าสักยาว (Amphoe Pa Sak Yao)")',
+        "province": 'province: Name of the province (string, e.g., "จังหวัดเชียงใหม่ (Chiang Mai Province)")'
     }
 
     if fields is None:

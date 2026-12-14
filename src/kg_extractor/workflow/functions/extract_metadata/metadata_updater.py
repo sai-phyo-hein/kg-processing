@@ -301,6 +301,10 @@ class MetadataUpdater:
             'location_village': metadata.get('location_village', ''),
             'location_moo': metadata.get('location_moo', ''),
             'location_country': metadata.get('location_country', ''),
+            'village_name': metadata.get('village_name', ''),
+            'subdistrict': metadata.get('subdistrict', ''),
+            'district': metadata.get('district', ''),
+            'province': metadata.get('province', ''),
         }
 
         # Create embedding

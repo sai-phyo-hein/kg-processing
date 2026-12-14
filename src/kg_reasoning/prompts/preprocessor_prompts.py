@@ -196,7 +196,7 @@ COMMUNITY_FILTER_SYSTEM_PROMPT = """You are a community relevance filter for a k
 You will receive:
   1. A user query.
   2. A JSON array of community metadata records, each containing a "unique_id" and
-     descriptive fields such as location_village, location_moo, document_title, etc.
+     descriptive fields such as location_village, location_moo, village_name, subdistrict, district, province, document_title, etc.
 
 Your task is to decide which communities are relevant to the user query and return
 ONLY their unique_ids as a JSON object.
